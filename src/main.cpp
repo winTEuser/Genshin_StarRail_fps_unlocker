@@ -1422,6 +1422,70 @@ typedef struct inject_arg
     PHook_func_list PfuncList;//Phook_funcPtr_list
 }inject_arg, *Pinject_arg;
 
+// Select the mobile gamepad layout when -EnableMobileUI is active.
+static void Patch_GI_MobileGamepad(HANDLE hProcess, LPVOID textBase, size_t textSize, uintptr_t remoteBase)
+{
+    const char* refSig =
+        "56 48 83 EC 20 48 89 CA 80 3D ? ? ? ? 00 75 ? "
+        "48 BE 00 00 A0 44 00 00 34 44 8B 82 ? ? ? ? 83 F8 02 74 ? "
+        "83 F8 01 75 ? 48 BE 00 00 C8 44 00 00 61 44 EB ? "
+        "80 3D ? ? ? ? 00 48 8B 05 ? ? ? ? 75 ? 48 8B 80 ? ? ? ? "
+        "48 85 C0 74 ? 8B 88 ? ? ? ? E8 ? ? ? ? 84 C0 75 ? "
+        "48 BE 00 00 F0 44 00 00 87 44 48 89 F0";
+
+    uint8_t* ref = (uint8_t*)PatternScan_Region(textBase, textSize, refSig);
+    if (!ref)
+        return;
+
+    // UIManager::GetReferenceResolution + 0x59 calls UIManager::IsMobileGamepad.
+    uint8_t* callSite = ref + 0x59;
+    uintptr_t fnAddr = (uintptr_t)callSite + 5 + (intptr_t)*(int32_t*)(callSite + 1);
+    uint8_t* fn = (uint8_t*)fnAddr;
+    if (fnAddr < (uintptr_t)textBase || fnAddr + 0x10 > (uintptr_t)textBase + textSize)
+        return;
+
+    // push rsi; push rdi; push rbx; sub rsp,20h
+    static const uint8_t prologue[7] = { 0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x20 };
+    if (memcmp(fn, prologue, sizeof(prologue)) != 0)
+        return;
+
+    uintptr_t fnRemote = remoteBase + (uintptr_t)(fn - (uint8_t*)textBase);
+
+    // Allocate a trampoline close enough for a rel32 jump.
+    uintptr_t tramp = 0;
+    for (uint64_t delta = 0x10000; !tramp && delta < 0x70000000; delta += 0x1000)
+    {
+        if (delta >= fnRemote)
+            break;
+        tramp = (uintptr_t)VirtualAllocEx_Internal(hProcess, (void*)(fnRemote - delta), 0x1000, PAGE_EXECUTE_READWRITE);
+    }
+    if (!tramp)
+        return;
+
+    uint8_t code[0x40] = { 0 };
+    size_t n = 0;
+    code[n++] = 0x83; code[n++] = 0xF9; code[n++] = 0x02;                    // cmp ecx, 2
+    code[n++] = 0x75; code[n++] = 0x06;                                      // jne .orig
+    code[n++] = 0xB8; code[n++] = 0x01; code[n++] = 0x00; code[n++] = 0x00; code[n++] = 0x00; // mov eax, 1
+    code[n++] = 0xC3;                                                        // ret
+    memcpy(code + n, prologue, sizeof(prologue)); n += sizeof(prologue);      // .orig
+    code[n++] = 0xE9;                                                        // jmp fn+7
+    int32_t backRel = (int32_t)((fnRemote + 7) - (tramp + n + 4));
+    memcpy(code + n, &backRel, 4); n += 4;
+
+    if (!WriteProcessMemoryInternal(hProcess, (void*)tramp, code, n, 0))
+    {
+        VirtualFreeEx_Internal(hProcess, (void*)tramp, 0, MEM_RELEASE);
+        return;
+    }
+
+    uint8_t patch[7] = { 0xE9, 0, 0, 0, 0, 0x90, 0x90 };
+    int32_t jmpRel = (int32_t)(tramp - (fnRemote + 5));
+    memcpy(patch + 1, &jmpRel, 4);
+    if (!WriteProcessMemoryInternal(hProcess, (void*)fnRemote, patch, sizeof(patch), 0))
+        VirtualFreeEx_Internal(hProcess, (void*)tramp, 0, MEM_RELEASE);
+}
+
 //Code inject
 static uint64_t inject_patch(HANDLE Tar_handle, LPVOID Tar_ModBase, LPVOID _ptr_fps, inject_arg* arg)
 {
@@ -2408,6 +2472,8 @@ __genshin_il:
                 Use_mobile_UI = 0;
             }
             if (!Use_mobile_UI) wprintf_s(L"Mobile UI pattern outdate, disable Mobile UI features.\n");
+            else
+                Patch_GI_MobileGamepad(pi->hProcess, Copy_Text_VA, Text_Vsize, (uintptr_t)Text_Remote_RVA);
         }
 		injectarg.PfuncList = &GI_Func;
     }
