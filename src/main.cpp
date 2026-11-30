@@ -1578,7 +1578,11 @@ static uint64_t inject_patch(HANDLE Tar_handle, LPVOID Tar_ModBase, LPVOID _ptr_
             Phooked_func_struct PgetMobilePad = (Phooked_func_struct)hook_info_ptr;
             uint8_t patch_code[] =
             {
-                0xB8, 0x01, 0x00, 0x00, 0x00, 0xC3, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC
+                0x31, 0xC0,              // xor eax, eax
+                0x83, 0xF9, 0x02,        // cmp ecx, 2
+                0x0F, 0x94, 0xC0,        // sete al
+                0xC3,                    // ret
+                0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC
             };
 			PgetMobilePad->hookedpart = *(__m128i*)patch_code;
 			PgetMobilePad->func_addr = GI_Func->Func_isMobileGamePad;
