@@ -1410,6 +1410,7 @@ typedef struct Hook_func_list
 	uint32_t Grph_inputcl_VA;
     //---------sfl---------//
     uint64_t Func_getDPI;
+    uint64_t Func_isMobileGamePad;
 }Hook_func_list, *PHook_func_list;
 
 typedef struct inject_arg
@@ -1536,7 +1537,7 @@ static uint64_t inject_patch(HANDLE Tar_handle, LPVOID Tar_ModBase, LPVOID _ptr_
             *(int32_t*)(((uint64_t)(&Pfps_patch->hookedpart)) + mask) = immva;
             hook_info_ptr = (uint64_t)hook_info_ptr + sizeof(hooked_func_struct);
         }
-
+		//for GI mobile ui set, once only, remove the hook after set ui
         if (GI_Func->UI_unhook_time)
         {
             *(uint64_t*)(_sc_buffer + 0x40) = GI_Func->UI_unhook_time;
@@ -1571,6 +1572,24 @@ static uint64_t inject_patch(HANDLE Tar_handle, LPVOID Tar_ModBase, LPVOID _ptr_
             }
 
             hook_info_ptr = (uint64_t)hook_info_ptr + sizeof(hooked_func_struct);
+        }
+        if (GI_Func->Func_isMobileGamePad)
+        {
+            Phooked_func_struct PgetMobilePad = (Phooked_func_struct)hook_info_ptr;
+            uint8_t patch_code[] =
+            {
+                0xB8, 0x01, 0x00, 0x00, 0x00, 0xC3, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC
+            };
+			PgetMobilePad->hookedpart = *(__m128i*)patch_code;
+			PgetMobilePad->func_addr = GI_Func->Func_isMobileGamePad;
+            if (!ReadProcessMemoryInternal(Tar_handle, (void*)PgetMobilePad->func_addr, (void*)&PgetMobilePad->orgpart, 0x10, 0))
+            {
+                Show_Error_Msg(L"Failed ReadFunc 2 (GI_mobile_pad)");
+            }
+            if (!WriteProcessMemoryInternal(Tar_handle, (void*)PgetMobilePad->func_addr, (void*)&PgetMobilePad->hookedpart, 0x10, 0))
+            {
+                Show_Error_Msg(L"Failed WriteFunc 2 (GI_mobile_pad)");
+            }
         }
     }
 __exit_block:
@@ -2391,6 +2410,18 @@ __genshin_il:
                 {
                     Show_Error_Msg(L"Get DPI_Scale Fail !");
                 }
+            }
+            address = (int64_t)PatternScan_Region(Copy_Text_VA, Text_Vsize, "48 8B 80 ?? ?? ?? ?? 48 85 C0 74 0F 8B 88 ?? ?? ?? ?? E8 ?? ?? ?? ?? 84 C0 75");
+            if (address)
+            {
+                int64_t rip = address;
+                rip += 0x13;
+                rip += *(int32_t*)(rip)+4;
+                GI_Func.Func_isMobileGamePad = rip - (int64_t)Copy_Text_VA + (int64_t)Text_Remote_RVA;
+            }
+            else
+            {
+                Show_Error_Msg(L"Get Func_isMobileGamePad Fail !");
             }
 
             //Unhook_hook
