@@ -1421,6 +1421,7 @@ typedef struct inject_arg
     uint64_t P_UnityWndclass;
     uint64_t payloadoep;
     PHook_func_list PfuncList;//Phook_funcPtr_list
+    uint64_t Pfps_direct;//GI 7.3+: remote VA of targetFrameRate global, written directly when verify hook is unavailable
 }inject_arg, *Pinject_arg;
 
 //Code inject
@@ -1510,7 +1511,11 @@ static uint64_t inject_patch(HANDLE Tar_handle, LPVOID Tar_ModBase, LPVOID _ptr_
                 goto __exit_block;
             }
         }
-        if (1)//basefps
+        if (arg->Pfps_direct)//GI 7.3+: no code patch, sync thread writes fps to the global itself
+        {
+            *(uint64_t*)(_sc_buffer + 0x18) = arg->Pfps_direct;
+        }
+        else//basefps
         {
             uint64_t Private_buffer = 0;
             for (uint64_t buffer = 0x10000; !Private_buffer && buffer < 0x7FFF8000; buffer += 0x1000)
@@ -2104,6 +2109,7 @@ __Get_target_sec:
     }
 
     LPVOID pfps = 0;
+    uint64_t GI_fps_global = 0;//remote VA of targetFrameRate global
     int64_t address = 0;
     if (isGenshin)
     {
@@ -2199,6 +2205,7 @@ __Get_target_sec:
             rip += 4;
             //rip += *(int32_t*)(rip)+4;
             pfps = (LPVOID)(rip - (int64_t)Copy_Text_VA + (int64_t)Text_Remote_RVA);
+            GI_fps_global = (uint64_t)(address + 8 + *(int32_t*)(address + 4) - (int64_t)Copy_Text_VA + (int64_t)Text_Remote_RVA);
             goto __genshin_il;
         }
         address = (int64_t)PatternScan_Region(Copy_Text_VA, Text_Vsize, "7E 0C E8 ?? ?? ?? ?? 66 0F 6E C8 0F 5B C9");//5.4
@@ -2346,10 +2353,18 @@ __genshin_il:
         }
         else
         {
-            Show_Error_Msg(L"GetFunc Fail ! GIxv");
-            TerminateProcess_Internal(pi->hProcess, 0);
-            CloseHandle_Internal(pi->hProcess);
-            return 0;
+            if (GI_fps_global)//GI 7.3+: verify func gone, write targetFrameRate directly
+            {
+                injectarg.Pfps_direct = GI_fps_global;
+                wprintf_s(L"Verify pattern not found, use direct fps write mode.\n");
+            }
+            else
+            {
+                Show_Error_Msg(L"GetFunc Fail ! GIxv");
+                TerminateProcess_Internal(pi->hProcess, 0);
+                CloseHandle_Internal(pi->hProcess);
+                return 0;
+            }
         }
         if (Use_mobile_UI)
         {
