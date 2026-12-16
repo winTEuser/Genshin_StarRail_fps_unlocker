@@ -1421,6 +1421,7 @@ typedef struct inject_arg
     uint64_t P_UnityWndclass;
     uint64_t payloadoep;
     PHook_func_list PfuncList;//Phook_funcPtr_list
+    uint64_t FpsTarget;//Genshin 7.3+ writable FPS global
 }inject_arg, *Pinject_arg;
 
 //Code inject
@@ -1491,8 +1492,12 @@ static uint64_t inject_patch(HANDLE Tar_handle, LPVOID Tar_ModBase, LPVOID _ptr_
     }
     if (isGenshin && GI_Func)
     {
+        if (arg->FpsTarget)
+        {
+            *(uint64_t*)(_sc_buffer + 0x18) = arg->FpsTarget;
+        }
         //hookverfiy
-        if (arg->verfiy)
+        if (!arg->FpsTarget && arg->verfiy)
         {
             *(uint64_t*)(_sc_buffer + 0x20) = ((uint64_t)Remote_payload_buffer + 0x2000);//Hookinfo_buffer
             *(uint64_t*)(_sc_buffer + 0x28) = arg->verfiy;//func
@@ -1510,7 +1515,7 @@ static uint64_t inject_patch(HANDLE Tar_handle, LPVOID Tar_ModBase, LPVOID _ptr_
                 goto __exit_block;
             }
         }
-        if (1)//basefps
+        if (!arg->FpsTarget)//basefps
         {
             uint64_t Private_buffer = 0;
             for (uint64_t buffer = 0x10000; !Private_buffer && buffer < 0x7FFF8000; buffer += 0x1000)
@@ -2191,6 +2196,18 @@ __Get_target_sec:
     //get fps ptr
     if (isGenshin)
     {
+        // Genshin 7.3: movd reads the writable FPS global directly.
+        address = (int64_t)PatternScan_Region(Copy_Text_VA, Text_Vsize, "66 0F 6E 0D ?? ?? ?? ?? 0F 57 C0 0F 5B C9 0F 2F C1 72");
+        if (address)
+        {
+            int64_t rip = address;
+            int32_t disp = *(int32_t*)(rip + 4);
+            rip += 8;
+            rip += disp;
+            injectarg.FpsTarget = (uint64_t)(rip - (int64_t)Copy_Text_VA + (int64_t)Text_Remote_RVA);
+            pfps = (LPVOID)injectarg.FpsTarget;
+            goto __genshin_il;
+        }
         //66 0F 6E 0D ?? ?? ?? ?? 0F 57 C0 0F 5B C9
         address = (int64_t)PatternScan_Region(Copy_Text_VA, Text_Vsize, "66 0F 6E 0D ?? ?? ?? ?? 0F 57 C0 0F 5B C9");//5.5
         if (address)
@@ -2344,7 +2361,7 @@ __genshin_il:
             rip += *(int32_t*)(rip)+4;
             injectarg.verfiy = rip - (int64_t)Copy_Text_VA + (int64_t)Text_Remote_RVA;
         }
-        else
+        else if (!injectarg.FpsTarget)
         {
             Show_Error_Msg(L"GetFunc Fail ! GIxv");
             TerminateProcess_Internal(pi->hProcess, 0);
