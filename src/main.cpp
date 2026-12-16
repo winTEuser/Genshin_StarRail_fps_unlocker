@@ -2179,9 +2179,12 @@ __Get_target_sec:
                 address = (int64_t)PatternScanRegionEx(Copy_Text_VA, Text_Vsize, "FF E1", &info);
                 if (address)
                 {
-                    DWORD64 randnum;
-					_rdrand64_step(&randnum);
-                    address = buffer[((randnum ^ (DWORD64)address) % (info.count + 1))];
+                    do
+                    {
+                        DWORD64 randnum;
+                        _rdrand64_step(&randnum);
+                        address = buffer[((randnum ^ (DWORD64)address) % (info.count + 1))];
+                    } while ((address & 0xF));
                     injectarg.payloadoep = address - (uintptr_t)Copy_Text_VA + (uintptr_t)Text_Remote_RVA;
                 }
 				VirtualFree_Internal(buffer, 0, MEM_RELEASE);
@@ -2192,7 +2195,7 @@ __Get_target_sec:
     if (isGenshin)
     {
         //66 0F 6E 0D ?? ?? ?? ?? 0F 57 C0 0F 5B C9
-        address = (int64_t)PatternScan_Region(Copy_Text_VA, Text_Vsize, "66 0F 6E 0D ?? ?? ?? ?? 0F 57 C0 0F 5B C9");//5.5
+        address = (int64_t)PatternScan_Region(Copy_Text_VA, Text_Vsize, "66 0F 6E 0D ?? ?? ?? ?? 0F 57 C0 0F 5B C9 0F 29");//5.5
         if (address)
         {
             int64_t rip = address;
@@ -2237,7 +2240,8 @@ __Get_target_sec:
         return 0;
     }
     else
-    {//HKSR_pattern
+    {   
+        //HKSR_pattern
         isHook = 0;
         address = (int64_t)PatternScan_Region(Copy_Text_VA, Text_Vsize, "66 0F 6E 05 ?? ?? ?? ?? F2 0F 10 3D ?? ?? ?? ?? 0F 5B C0"); //ver 1.0 - last
         if (address)
@@ -2317,20 +2321,36 @@ __genshin_il:
         }
         if (isHook)
         {
-            address = (int64_t)PatternScan_Region(Copy_Text_VA, Text_Vsize, "48 89 F1 E8 ?? ?? ?? ?? 8B 3D ?? ?? ?? ?? 48 8B 0D");
+            address = (int64_t)PatternScan_Region(Copy_Text_VA, Text_Vsize, "48 89 FE 48 89 F9 E8 ?? ?? ?? ?? 8B 0D");
             if (address)
             {
                 int64_t rip = address;
-                rip += 10;
+                rip += 0xD;
                 rip += *(int32_t*)rip;
                 rip += 4;
                 injectarg.Pfps = rip - (int64_t)Copy_Text_VA + (int64_t)Text_Remote_RVA;
             }
+            else if (address = (int64_t)PatternScan_Region(Copy_Text_VA, Text_Vsize, "48 89 F1 E8 ?? ?? ?? ?? 8B 3D ?? ?? ?? ?? 48 8B 0D"))
+            {
+                int64_t rip = (int64_t)address;
+                rip += 10;
+                rip += *(int32_t*)rip;
+                rip += 4;
+                injectarg.Pfps = rip - (uintptr_t)Copy_Text_VA + (uintptr_t)Text_Remote_RVA;
+            }
+            else isHook = 0;
         }
-        else isHook = 0;
+        
         //verfiyhook
-        address = (int64_t)PatternScan_Region(Copy_Text_VA, Text_Vsize, "E8 ?? ?? ?? ?? EB 0D 48 89 F1 BA 02 00 00 00 E8 ?? ?? ?? ?? 48 89 F1 31 D2");
+        address = (int64_t)PatternScan_Region(Copy_Text_VA, Text_Vsize, "44 8B 86 ?? ?? ?? ?? 48 8B 90 ?? ?? ?? ?? E8 ?? ?? ?? ?? 48 89 F1 31 D2 41 B0 01");
         if (address)
+        {
+            int64_t rip = address;
+            rip += 0xF;
+            rip += *(int32_t*)(rip)+4;
+            injectarg.verfiy = rip - (int64_t)Copy_Text_VA + (int64_t)Text_Remote_RVA;
+        }
+        else if (address = (int64_t)PatternScan_Region(Copy_Text_VA, Text_Vsize, "E8 ?? ?? ?? ?? EB 0D 48 89 F1 BA 02 00 00 00 E8 ?? ?? ?? ?? 48 89 F1 31 D2")) //before 7.2
         {
             int64_t rip = address;
             rip += 0x1;
@@ -2388,11 +2408,11 @@ __genshin_il:
             {
                 Use_mobile_UI = 0;
             }
-            address = (int64_t)PatternScan_Region(Copy_Text_VA, Text_Vsize, "48 8B 05 ?? ?? ?? ?? 0F 85 ?? ?? ?? ?? 48 8B B8 ?? ?? ?? ?? 48 85 FF 0F 84 ?? ?? ?? ?? 83 BF ?? ?? ?? ?? 03");
+            address = (int64_t)PatternScan_Region(Copy_Text_VA, Text_Vsize, "48 8B B8 ?? ?? ?? ?? 48 85 FF 0F 84 ?? ?? ?? ?? 83 BF ?? ?? ?? ?? 03");
             if (address)
             {
                 int64_t rip = address;
-                rip += 0x10;
+                rip += 0x3;
                 GI_Func.Grph_inputcl_VA = *(int32_t*)(rip);
             }
             else
@@ -2408,6 +2428,11 @@ __genshin_il:
                     int64_t rip = (int64_t)address;
                     rip += 0x4;
                     rip += *(int32_t*)(rip)+4;
+                    if (*(uint8_t*)rip == 0xE9)
+                    {
+                        rip += 0x1;
+                        rip += *(int32_t*)(rip)+4;
+                    }
                     GI_Func.Func_getDPI = rip - (uintptr_t)Copy_Text_VA + (uintptr_t)Text_Remote_RVA;
                 }
                 else
@@ -2415,8 +2440,16 @@ __genshin_il:
                     Show_Error_Msg(L"Get DPI_Scale Fail !");
                 }
             }
-            address = (int64_t)PatternScan_Region(Copy_Text_VA, Text_Vsize, "48 8B 80 ?? ?? ?? ?? 48 85 C0 74 0F 8B 88 ?? ?? ?? ?? E8 ?? ?? ?? ?? 84 C0 75");
+            //8B 88 ?? ?? ?? ?? E8 ?? ?? ?? ?? 48 89 F1 89 C2 E8 ?? ?? ?? ?? 48 89 F1
+            address = (int64_t)PatternScan_Region(Copy_Text_VA, Text_Vsize, "8B 88 ?? ?? ?? ?? E8 ?? ?? ?? ?? 48 89 F1 89 C2 E8 ?? ?? ?? ?? 48 89 F1");
             if (address)
+            {
+                int64_t rip = (int64_t)address;
+                rip += 0x7;
+                rip += *(int32_t*)(rip)+4;
+                GI_Func.Func_isMobileGamePad = rip - (uintptr_t)Copy_Text_VA + (uintptr_t)Text_Remote_RVA;
+            }
+            else if (address = (int64_t)PatternScan_Region(Copy_Text_VA, Text_Vsize, "48 8B 80 ?? ?? ?? ?? 48 85 C0 74 0F 8B 88 ?? ?? ?? ?? E8 ?? ?? ?? ?? 84 C0 75"))
             {
                 int64_t rip = address;
                 rip += 0x13;
@@ -2427,11 +2460,18 @@ __genshin_il:
             {
                 Show_Error_Msg(L"Get Func_isMobileGamePad Fail !");
             }
-
             //Unhook_hook
             //old 48 89 F1 E8 ?? ?? ?? ?? 48 89 D9 E8 ?? ?? ?? ?? 80 3D ?? ?? ?? ?? 00 0F 85 ?? ?? ?? ?? 48 8B 0D ?? ?? ?? ?? 80 B9 ?? ?? ?? ?? 00
-            address = (int64_t)PatternScan_Region(Copy_Text_VA, Text_Vsize, "E8 ?? ?? ?? ?? 48 89 D9 E8 ?? ?? ?? ?? 80 3D ?? ?? ?? ?? 00 0F 85 ?? ?? ?? ?? 48 8B 0D");
+            //E8 ?? ?? ?? ?? 48 89 D9 E8 ?? ?? ?? ?? E8 ?? ?? ?? ?? 48 89 D9 E8
+            address = (int64_t)PatternScan_Region(Copy_Text_VA, Text_Vsize, "E8 ?? ?? ?? ?? 48 89 D9 E8 ?? ?? ?? ?? E8 ?? ?? ?? ?? 48 89 D9 E8");
             if (address)
+            {
+                int64_t rip = address;
+                rip += 0x9;
+                rip += *(int32_t*)(rip)+4;
+                GI_Func.UI_unhook_time = rip - (int64_t)Copy_Text_VA + (int64_t)Text_Remote_RVA;
+            }
+            else if (address = (int64_t)PatternScan_Region(Copy_Text_VA, Text_Vsize, "E8 ?? ?? ?? ?? 48 89 D9 E8 ?? ?? ?? ?? 80 3D ?? ?? ?? ?? 00 0F 85 ?? ?? ?? ?? 48 8B 0D"))
             {
                 int64_t rip = address;
                 rip += 0x9;
