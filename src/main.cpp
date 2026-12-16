@@ -47,6 +47,7 @@ bool isHook = 0;
 bool is_old_version = 0;
 bool isAntimiss = 1;
 bool AutoExit = 0;
+bool ForceApplyFpsPatch = 0;   // 7.3.0: verify target may not be called, apply the fps patch once at startup
 HWND _console_HWND = 0;
 BYTE ConfigPriorityClass = 1;
 uint32_t GamePriorityClass = NORMAL_PRIORITY_CLASS;
@@ -1536,6 +1537,17 @@ static uint64_t inject_patch(HANDLE Tar_handle, LPVOID Tar_ModBase, LPVOID _ptr_
             int32_t immva = (int64_t)((Private_buffer - (uint64_t)_ptr_fps) - 4);
             *(int32_t*)(((uint64_t)(&Pfps_patch->hookedpart)) + mask) = immva;
             hook_info_ptr = (uint64_t)hook_info_ptr + sizeof(hooked_func_struct);
+            if (ForceApplyFpsPatch)
+            {
+                // The selected verify target is not called on 7.3.0 startup, so apply the
+                // same hookedpart the verifier wrapper would apply. The hook list is kept
+                // so the wrapper can still restore/reapply it if that target is called later.
+                if (!WriteProcessMemoryInternal(Tar_handle, (void*)alienaddr, (void*)&Pfps_patch->hookedpart, 0x10, 0))
+                {
+                    Show_Error_Msg(L"Failed apply fps patch (Base_fps)");
+                    return 0;
+                }
+            }
         }
 		//for GI mobile ui set, once only, remove the hook after set ui
         if (GI_Func->UI_unhook_time)
@@ -2191,6 +2203,18 @@ __Get_target_sec:
     //get fps ptr
     if (isGenshin)
     {
+        // 7.3.0: the generic pattern matches two read sites; the first is only a getter.
+        // Keep the displacement wildcarded and use the trailing movaps to uniquely match the real limiter.
+        address = (int64_t)PatternScan_Region(Copy_Text_VA, Text_Vsize, "66 0F 6E 0D ?? ?? ?? ?? 0F 57 C0 0F 5B C9 0F 29 74 24 30");//7.3.0
+        if (address)
+        {
+            int64_t rip = address;
+            rip += 4;
+            pfps = (LPVOID)(rip - (int64_t)Copy_Text_VA + (int64_t)Text_Remote_RVA);
+            ForceApplyFpsPatch = 1;
+            goto __genshin_il;
+        }
+
         //66 0F 6E 0D ?? ?? ?? ?? 0F 57 C0 0F 5B C9
         address = (int64_t)PatternScan_Region(Copy_Text_VA, Text_Vsize, "66 0F 6E 0D ?? ?? ?? ?? 0F 57 C0 0F 5B C9");//5.5
         if (address)
@@ -2329,8 +2353,16 @@ __genshin_il:
         }
         else isHook = 0;
         //verfiyhook
-        address = (int64_t)PatternScan_Region(Copy_Text_VA, Text_Vsize, "E8 ?? ?? ?? ?? EB 0D 48 89 F1 BA 02 00 00 00 E8 ?? ?? ?? ?? 48 89 F1 31 D2");
+        // 7.3.0 signature first, old 5.x signatures as fallback.
+        address = (int64_t)PatternScan_Region(Copy_Text_VA, Text_Vsize, "E8 ?? ?? ?? ?? EB 0A BA 01 00 00 00 E8 ?? ?? ?? ?? B0 01 EB D2");//7.3.0
         if (address)
+        {
+            int64_t rip = address;
+            rip += 0x1;
+            rip += *(int32_t*)(rip)+4;
+            injectarg.verfiy = rip - (int64_t)Copy_Text_VA + (int64_t)Text_Remote_RVA;
+        }
+        else if (address = (int64_t)PatternScan_Region(Copy_Text_VA, Text_Vsize, "E8 ?? ?? ?? ?? EB 0D 48 89 F1 BA 02 00 00 00 E8 ?? ?? ?? ?? 48 89 F1 31 D2"))
         {
             int64_t rip = address;
             rip += 0x1;
