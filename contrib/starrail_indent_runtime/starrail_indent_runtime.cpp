@@ -11,6 +11,8 @@
 #define NOMINMAX
 #include <Windows.h>
 #include <TlHelp32.h>
+#include <cerrno>
+#include <cmath>
 #include <climits>
 #include <cstdarg>
 #include <cstdint>
@@ -22,7 +24,6 @@
 #include <limits>
 #include <string>
 #include <utility>
-#include <vector>
 
 namespace {
 
@@ -38,6 +39,14 @@ constexpr uintptr_t kRvaGetMaxCustomHorizontalIndent = 0x1A0E8130;
 constexpr size_t kEntryCheckBytes = 12;
 constexpr size_t kAtomicPatchBytes = 8;
 constexpr size_t kMaxPatches = 3;
+constexpr size_t kMaxOtherThreads = 1024;
+constexpr int kMaxPatchAttempts = 32;
+constexpr size_t kMaxConfigValueChars = 64;
+constexpr size_t kConfigValueBufferChars = 1024;
+
+#if !defined(_M_X64)
+#error "StarRailIndentRuntime requires the tested x64 ABI"
+#endif
 
 constexpr uint8_t kExpectedIsMobilePlatform[kEntryCheckBytes] = {
     0x48, 0x83, 0xEC, 0x28, 0x80, 0x3D, 0xDA, 0xDE, 0x5B, 0xED, 0x00, 0x75};
@@ -79,10 +88,15 @@ void AppendLog(const wchar_t* fmt, ...) {
   LeaveCriticalSection(&g_log_lock);
 }
 
-std::wstring IniString(const wchar_t* key, const wchar_t* fallback) {
-  wchar_t buf[256]{};
+std::wstring IniString(const wchar_t* key, const wchar_t* fallback, bool& valid) {
+  wchar_t buf[kConfigValueBufferChars]{};
   std::wstring path = g_folder + L"\\" + kConfigFile;
-  GetPrivateProfileStringW(L"experiment", key, fallback, buf, _countof(buf), path.c_str());
+  const DWORD length =
+      GetPrivateProfileStringW(L"experiment", key, fallback, buf, _countof(buf), path.c_str());
+  if (length >= _countof(buf) - 1 || length > kMaxConfigValueChars) {
+    valid = false;
+    return fallback;
+  }
   return buf;
 }
 
@@ -101,7 +115,7 @@ std::wstring TrimAndLowerAscii(std::wstring value) {
 // Empty/missing values keep the compiled default. Unknown values mark the
 // configuration invalid so the worker installs nothing.
 bool IniBool(const wchar_t* key, bool fallback, bool& valid) {
-  std::wstring value = IniString(key, L"");
+  std::wstring value = IniString(key, L"", valid);
   if (value.empty()) return fallback;
   value = TrimAndLowerAscii(std::move(value));
   if (value == L"1" || value == L"true" || value == L"yes" || value == L"on") return true;
@@ -111,27 +125,48 @@ bool IniBool(const wchar_t* key, bool fallback, bool& valid) {
 }
 
 int IniInt(const wchar_t* key, int fallback, bool& valid) {
-  std::wstring value = IniString(key, L"");
+  std::wstring value = TrimAndLowerAscii(IniString(key, L"", valid));
   if (value.empty()) return fallback;
+  errno = 0;
   wchar_t* end = nullptr;
-  long parsed = wcstol(value.c_str(), &end, 0);
-  if (end == value.c_str() || *end != 0 || parsed < INT_MIN || parsed > INT_MAX) {
+  long parsed = wcstol(value.c_str(), &end, 10);
+  if (errno == ERANGE || end == value.c_str() || *end != 0 || parsed < INT_MIN ||
+      parsed > INT_MAX) {
     valid = false;
     return fallback;
   }
   return static_cast<int>(parsed);
 }
 
-float IniFloat(const wchar_t* key, float fallback, bool& valid) {
-  std::wstring value = IniString(key, L"");
-  if (value.empty()) return fallback;
-  wchar_t* end = nullptr;
-  double parsed = wcstod(value.c_str(), &end);
-  if (end == value.c_str() || *end != 0 || !(parsed > 0.0) || !(parsed < 100000.0)) {
+int IniAdaptiveType(const wchar_t* key, int fallback, bool& valid) {
+  const int value = IniInt(key, fallback, valid);
+  if (valid && value != -1 && value != 2) {
     valid = false;
     return fallback;
   }
-  return static_cast<float>(parsed);
+  return value;
+}
+
+// The game reads this value as a float. Parse a finite positive double first,
+// then validate the narrowed float again so 1e-50 cannot become a zero cap and
+// values beyond float range cannot silently become infinity.
+float IniFloat(const wchar_t* key, float fallback, bool& valid) {
+  std::wstring value = TrimAndLowerAscii(IniString(key, L"", valid));
+  if (value.empty()) return fallback;
+  errno = 0;
+  wchar_t* end = nullptr;
+  double parsed = wcstod(value.c_str(), &end);
+  if (errno == ERANGE || end == value.c_str() || *end != 0 || !std::isfinite(parsed) ||
+      !(parsed > 0.0) || !(parsed <= 1000.0)) {
+    valid = false;
+    return fallback;
+  }
+  const float narrowed = static_cast<float>(parsed);
+  if (!std::isfinite(narrowed) || !(narrowed > 0.0f) || !(narrowed <= 1000.0f)) {
+    valid = false;
+    return fallback;
+  }
+  return narrowed;
 }
 
 void HexBytes(const uint8_t* p, size_t n, wchar_t* out, size_t out_count) {
@@ -230,73 +265,155 @@ void* AllocateTrampolineNear(uint8_t* target) {
 
 class OtherThreads {
  public:
-  ~OtherThreads() { CloseAll(); }
+  ~OtherThreads() {
+    ResumeAll();
+    CloseAll();
+  }
 
-  bool Prepare(DWORD& error) {
+  // Repeat snapshot/suspend until a full pass finds no new process thread.
+  // When this succeeds every other known thread is suspended and new threads
+  // cannot be created by any of them until ResumeAll.
+  bool SuspendStable(DWORD& error) {
     error = ERROR_SUCCESS;
-    HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
-    if (snapshot == INVALID_HANDLE_VALUE) {
-      error = GetLastError();
-      return false;
-    }
-    const DWORD own_pid = GetCurrentProcessId();
-    const DWORD own_tid = GetCurrentThreadId();
-    std::vector<DWORD> ids;
-    THREADENTRY32 entry{};
-    entry.dwSize = sizeof(entry);
-    if (Thread32First(snapshot, &entry)) {
-      do {
-        if (entry.th32OwnerProcessID == own_pid && entry.th32ThreadID != own_tid) {
-          ids.push_back(entry.th32ThreadID);
-        }
-        entry.dwSize = sizeof(entry);
-      } while (Thread32Next(snapshot, &entry));
-    }
-    const DWORD enumerate_error = GetLastError();
-    CloseHandle(snapshot);
-    if (enumerate_error != ERROR_NO_MORE_FILES) {
-      error = enumerate_error;
-      return false;
-    }
-    handles_.reserve(ids.size());
-    for (DWORD id : ids) {
-      HANDLE thread = OpenThread(THREAD_SUSPEND_RESUME, FALSE, id);
-      if (!thread) {
-        error = GetLastError();
-        CloseAll();
+    for (int round = 0; round < 128; ++round) {
+      if (!AddNewThreads()) {
+        error = last_error_;
         return false;
       }
-      handles_.push_back(thread);
+      for (size_t i = 0; i < count_; ++i) {
+        if (suspended_[i]) continue;
+        if (SuspendThread(handles_[i]) == static_cast<DWORD>(-1)) {
+          error = GetLastError();
+          return false;
+        }
+        suspended_[i] = true;
+      }
+      const size_t before = count_;
+      if (!AddNewThreads()) {
+        error = last_error_;
+        return false;
+      }
+      if (count_ == before) return true;
+    }
+    error = ERROR_TIMEOUT;
+    return false;
+  }
+
+  // Return false with error==ERROR_SUCCESS when some suspended thread's RIP is
+  // inside [target, target+8), the bytes that installation will overwrite.
+  // The caller must resume and retry rather than modify that thread's stream.
+  bool CheckInstructionPointers(uint8_t* const targets[], size_t target_count, DWORD& error,
+                                DWORD& hit_tid, uintptr_t& hit_rip, size_t& hit_target) const {
+    error = ERROR_SUCCESS;
+    for (size_t i = 0; i < count_; ++i) {
+      if (!suspended_[i]) {
+        error = ERROR_INVALID_DATA;
+        return false;
+      }
+      CONTEXT context{};
+      context.ContextFlags = CONTEXT_CONTROL;
+      if (!GetThreadContext(handles_[i], &context)) {
+        error = GetLastError();
+        return false;
+      }
+      const uintptr_t rip = static_cast<uintptr_t>(context.Rip);
+      for (size_t j = 0; j < target_count; ++j) {
+        const uintptr_t begin = reinterpret_cast<uintptr_t>(targets[j]);
+        if (rip >= begin && rip < begin + kAtomicPatchBytes) {
+          hit_tid = ids_[i];
+          hit_rip = rip;
+          hit_target = j;
+          return false;
+        }
+      }
     }
     return true;
   }
 
-  size_t SuspendAll() {
-    size_t suspended = 0;
-    for (HANDLE thread : handles_) {
-      if (SuspendThread(thread) == static_cast<DWORD>(-1)) break;
-      ++suspended;
+  void ResumeAll() {
+    for (size_t i = 0; i < count_; ++i) {
+      if (suspended_[i]) {
+        ResumeThread(handles_[i]);
+        suspended_[i] = false;
+      }
     }
-    return suspended;
   }
 
-  void ResumeFirst(size_t count) {
-    for (size_t i = 0; i < count && i < handles_.size(); ++i) ResumeThread(handles_[i]);
-  }
-
-  void ResumeAll() { ResumeFirst(handles_.size()); }
-
-  size_t size() const { return handles_.size(); }
+  size_t size() const { return count_; }
 
   void CloseAll() {
-    for (HANDLE thread : handles_) {
-      if (thread) CloseHandle(thread);
+    for (size_t i = 0; i < count_; ++i) {
+      if (handles_[i]) CloseHandle(handles_[i]);
+      handles_[i] = nullptr;
+      ids_[i] = 0;
+      suspended_[i] = false;
     }
-    handles_.clear();
+    count_ = 0;
   }
 
  private:
-  std::vector<HANDLE> handles_;
+  bool Contains(DWORD id) const {
+    for (size_t i = 0; i < count_; ++i) {
+      if (ids_[i] == id) return true;
+    }
+    return false;
+  }
+
+  bool AddNewThreads() {
+    last_error_ = ERROR_SUCCESS;
+    HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+    if (snapshot == INVALID_HANDLE_VALUE) {
+      last_error_ = GetLastError();
+      return false;
+    }
+    const DWORD own_pid = GetCurrentProcessId();
+    const DWORD own_tid = GetCurrentThreadId();
+    THREADENTRY32 entry{};
+    entry.dwSize = sizeof(entry);
+    bool ok = true;
+    if (Thread32First(snapshot, &entry)) {
+      do {
+        if (entry.th32OwnerProcessID == own_pid && entry.th32ThreadID != own_tid &&
+            !Contains(entry.th32ThreadID)) {
+          if (count_ >= kMaxOtherThreads) {
+            last_error_ = ERROR_BUFFER_OVERFLOW;
+            ok = false;
+            break;
+          }
+          HANDLE thread = OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT |
+                                         THREAD_QUERY_INFORMATION,
+                                     FALSE, entry.th32ThreadID);
+          if (!thread) {
+            const DWORD open_error = GetLastError();
+            if (open_error == ERROR_INVALID_PARAMETER) continue;  // exited after snapshot
+            last_error_ = open_error;
+            ok = false;
+            break;
+          }
+          handles_[count_] = thread;
+          ids_[count_] = entry.th32ThreadID;
+          suspended_[count_] = false;
+          ++count_;
+        }
+        entry.dwSize = sizeof(entry);
+      } while (Thread32Next(snapshot, &entry));
+    }
+    if (ok) {
+      const DWORD end_error = GetLastError();
+      if (end_error != ERROR_NO_MORE_FILES && end_error != ERROR_SUCCESS) {
+        last_error_ = end_error;
+        ok = false;
+      }
+    }
+    CloseHandle(snapshot);
+    return ok;
+  }
+
+  HANDLE handles_[kMaxOtherThreads]{};
+  DWORD ids_[kMaxOtherThreads]{};
+  bool suspended_[kMaxOtherThreads]{};
+  size_t count_ = 0;
+  DWORD last_error_ = ERROR_SUCCESS;
 };
 
 struct Installation {
@@ -436,7 +553,7 @@ DWORD WINAPI WorkerThread(LPVOID) {
   // does file I/O neither in DllMain nor after the game starts running.
   bool config_valid = true;
   const bool patch_mobile = IniBool(L"patch_is_mobile_platform", true, config_valid);
-  const int adaptive_type = IniInt(L"adaptive_device_type", -1, config_valid);
+  const int adaptive_type = IniAdaptiveType(L"adaptive_device_type", -1, config_valid);
   const float max_indent = IniFloat(L"max_horizontal_indent", 200.0f, config_valid);
   const bool patch_max = IniBool(L"patch_max_horizontal_indent", true, config_valid);
   if (!config_valid) {
@@ -536,7 +653,6 @@ DWORD WINAPI WorkerThread(LPVOID) {
     DWORD stub_old = 0;
     if (!VirtualProtect(trampoline, 0x1000, PAGE_EXECUTE_READ, &stub_old)) {
       AppendLog(L"trampoline protection failed (%lu); no patches installed", GetLastError());
-      VirtualFree(trampoline, 0, MEM_RELEASE);
       return 0;
     }
     const int64_t displacement = static_cast<int64_t>(reinterpret_cast<uintptr_t>(trampoline)) -
@@ -549,36 +665,56 @@ DWORD WINAPI WorkerThread(LPVOID) {
     spec.replacement[7] = 0x90;
   }
 
-  OtherThreads other_threads;
-  DWORD thread_error = ERROR_SUCCESS;
-  if (!other_threads.Prepare(thread_error)) {
-    AppendLog(L"could not prepare thread list (%lu); no patches installed", thread_error);
-    if (trampoline) VirtualFree(trampoline, 0, MEM_RELEASE);
-    return 0;
-  }
-  const size_t suspended = other_threads.SuspendAll();
-  if (suspended != other_threads.size()) {
-    other_threads.ResumeFirst(suspended);
+  Installation outcome{};
+  bool installed_during_attempt = false;
+  for (int attempt = 1; attempt <= kMaxPatchAttempts; ++attempt) {
+    OtherThreads other_threads;
+    DWORD thread_error = ERROR_SUCCESS;
+    if (!other_threads.SuspendStable(thread_error)) {
+      other_threads.ResumeAll();
+      other_threads.CloseAll();
+      AppendLog(L"could not suspend a stable thread set (attempt %d, error %lu); no patches installed",
+                attempt, thread_error);
+      return 0;
+    }
+    DWORD context_error = ERROR_SUCCESS;
+    DWORD hit_tid = 0;
+    uintptr_t hit_rip = 0;
+    size_t hit_index = 0;
+    if (!other_threads.CheckInstructionPointers(targets, spec_count, context_error, hit_tid, hit_rip,
+                                                hit_index)) {
+      const size_t other_count = other_threads.size();
+      other_threads.ResumeAll();
+      other_threads.CloseAll();
+      if (context_error != ERROR_SUCCESS) {
+        AppendLog(L"GetThreadContext failed (%lu); no patches installed", context_error);
+        return 0;
+      }
+      AppendLog(L"patch attempt %d deferred: thread %lu RIP %p is inside the overwrite range of %ls (%llu other threads)",
+                attempt, hit_tid, reinterpret_cast<void*>(hit_rip), specs[hit_index].name,
+                static_cast<unsigned long long>(other_count));
+      if (attempt == kMaxPatchAttempts) {
+        AppendLog(L"no quiescent moment after %d attempts; no patches installed", kMaxPatchAttempts);
+        return 0;
+      }
+      Sleep(5);
+      continue;
+    }
+    outcome = ApplyWhileSuspended(specs, targets, spec_count);
+    const size_t total_threads = other_threads.size();
+    other_threads.ResumeAll();
     other_threads.CloseAll();
-    AppendLog(L"could not suspend all process threads (%llu of %llu); no patches installed",
-              static_cast<unsigned long long>(suspended),
-              static_cast<unsigned long long>(other_threads.size()));
-    if (trampoline) VirtualFree(trampoline, 0, MEM_RELEASE);
+    installed_during_attempt = true;
+    AppendLog(L"installation synchronized: suspended %llu other threads with verified safe RIPs",
+              static_cast<unsigned long long>(total_threads));
+    break;
+  }
+  if (!installed_during_attempt) {
+    AppendLog(L"no installation attempt completed; no patches installed");
     return 0;
   }
-  const size_t total_threads = other_threads.size();
-  Installation outcome = ApplyWhileSuspended(specs, targets, spec_count);
-  other_threads.ResumeAll();
-  other_threads.CloseAll();
-  AppendLog(L"installation synchronized: suspended %llu other threads",
-            static_cast<unsigned long long>(total_threads));
 
   if (!outcome.ok) {
-    if (trampoline) {
-      // The target was restored before any thread resumed, so no live code
-      // can still reference this page.
-      VirtualFree(trampoline, 0, MEM_RELEASE);
-    }
     AppendLog(L"%ls: FAILED at %p (error %lu); rollback=%ls",
               specs[outcome.failed_index].name, targets[outcome.failed_index], outcome.error,
               outcome.rollback_ok ? L"complete; no patches remain" : L"INCOMPLETE");

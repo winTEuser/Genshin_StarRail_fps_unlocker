@@ -72,6 +72,16 @@ With the shipped INI, all three entry patches are enabled. With no INI, the
 code defaults to `adaptive_device_type=-1`; copy the INI next to the DLL and
 set it to `2`.
 
+Values are parsed strictly. Boolean keys accept only `1`, `0`, `true`, `false`,
+`yes`, `no`, `on`, or `off` (ASCII case-insensitive, surrounding whitespace
+ignored). `adaptive_device_type` accepts only `-1` or `2`.
+`max_horizontal_indent` must be finite, positive, and at most `1000` both as a
+parsed double and after conversion to float. A textual value longer than 64
+characters is rejected before numeric conversion; the INI read buffer is 1024
+characters and a full buffer is treated as invalid rather than truncated.
+Missing or empty values use the defaults above. Any other invalid value aborts
+the whole installation without writing memory.
+
 ## How it works
 
 The worker waits up to 90 seconds for a visible top-level window owned by this
@@ -91,12 +101,21 @@ does it install the following in-memory overrides:
 The first two overrides fit in one aligned 8-byte block (their short return
 sequences plus NOP padding). The float override uses a 5-byte relative jump
 to a small executable trampoline allocated in a free page within rel32 reach.
-The other threads are temporarily suspended while the final check, page
-protection changes, 8-byte `InterlockedExchange64` writes, instruction-cache
-flushes, and protection restoration take place. A failure restores every byte
-and page protection touched by the attempt before threads resume. New threads
-created after the thread snapshot are not suspended; their first read of an
-entry sees either the complete old 8-byte block or the complete new one.
+
+Before writing, the worker repeatedly takes a thread snapshot and suspends
+newly seen process threads until a complete snapshot finds no new unsuspended
+thread. For every suspended thread it reads `CONTEXT_CONTROL` with
+`GetThreadContext`. If any RIP lies in `[target, target+8)` of an entry that
+will be overwritten, the worker resumes all threads, waits 5 ms, and tries
+again, for at most 32 attempts. Failure to suspend a stable set, failure to
+read a context, or no quiescent attempt leaves memory unchanged.
+
+Only after that RIP check passes are page protections changed, the three
+8-byte `InterlockedExchange64` writes performed, the instruction cache
+flushed, and the original protections restored. Any failure restores every
+byte and page protection touched by the attempt before threads resume. This
+avoids both torn writes and resuming a thread in the middle of an already
+overwritten prologue.
 
 The native `Phone.json` UI-adaptation rules handle the HUD inset. The DLL does
 not write the resolution, draw custom margins, modify any file on disk, or
@@ -117,7 +136,12 @@ process exits.
   to the settings screen. Other mobile-only UI code may take different paths.
 - Installation briefly suspends the game's other threads while patching, which
   can cause a short pause. The plugin allocates one executable trampoline page
-  for the float override and leaves it mapped for the life of the process.
+  for the float override and intentionally leaves it mapped for the life of
+  the process, including after an installation failure or rollback. It is
+  never freed, so a stale instruction pointer cannot return to an unmapped
+  page. Installation aborts if a thread keeps executing inside a target's
+  overwrite range across all retry attempts or if a thread context cannot be
+  inspected.
 - If any required entry point, alignment check, thread suspension, memory
   protection change, atomic write, or cache flush fails, no override from the
   attempt is left active. Rollback can itself fail only if the OS refuses to
