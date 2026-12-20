@@ -17,9 +17,9 @@ pass its DLL to the existing `-loadlib` option.
   both sides. This was a direct screenshot measurement on one game build and
   one resolution; other HUD states and resolutions were not independently
   measured.
-- The offsets are build-specific and currently verified only for 4.7.0. The
-  DLL compares the expected entry bytes before writing any code. It refuses
-  unknown builds and does not guess addresses.
+- The offsets are build-specific and currently verified only for 4.7.0. Before
+  changing any code, the DLL checks every enabled entry point. It refuses the
+  whole installation on a mismatch or failure and does not guess addresses.
 - This is not an official game feature or a supported way to bypass
   anti-cheat. Injecting code and changing UI adaptation can carry account and
   stability risk. Do not use it unless you accept that risk.
@@ -54,8 +54,12 @@ Do not put the unlocker, plugin, or its config inside the game folder.
 
 ## Configuration
 
-`starrail_indent_runtime.ini` sits beside the DLL and is read once when the
-DLL is loaded. Edit it while the game is closed.
+`starrail_indent_runtime.ini` sits beside the DLL. The background worker reads
+it once, immediately after it starts and **before** waiting for the game
+module or window. It is not a snapshot taken at the moment of
+`DLL_PROCESS_ATTACH`; edit the INI only while the game is closed. An unknown,
+malformed, or overlong value is logged and aborts the installation instead of
+falling back to a partial set of overrides.
 
 | key | tested value | meaning |
 |---|---:|---|
@@ -70,19 +74,35 @@ set it to `2`.
 
 ## How it works
 
-After the game window exists, the DLL patches three native entry points in
-`GameAssembly.dll` in memory:
+The worker waits up to 90 seconds for a visible top-level window owned by this
+process whose class is exactly `UnityWndClass` and whose client area is larger
+than 320x200. If the wait times out it exits without changing memory.
+
+After that window exists, the DLL validates all enabled entry points in
+`GameAssembly.dll` before writing anything. An entry must be 8-byte aligned
+and match its recorded 12-byte fingerprint. Only if every enabled check passes
+does it install the following in-memory overrides:
 
 1. `RPG.Client.AppUtils.get_IsMobilePlatform` returns true.
 2. `RPG.Client.AppUtils.get_UIAdaptiveDeviceType` returns `Phone`.
 3. `RPG.Client.UIAdaptUtils.GetMaxCustomHorizontalIndentValue` returns the
    configured positive float.
 
-The native `Phone.json` UI-adaptation rules handle the HUD inset. The DLL
-does not write the resolution, draw custom margins, modify any file on disk,
-or implement a replacement HUD. The runtime log
-`starrail_indent_runtime.log` is written beside the DLL and records whether
-each expected entry matched and was patched.
+The first two overrides fit in one aligned 8-byte block (their short return
+sequences plus NOP padding). The float override uses a 5-byte relative jump
+to a small executable trampoline allocated in a free page within rel32 reach.
+The other threads are temporarily suspended while the final check, page
+protection changes, 8-byte `InterlockedExchange64` writes, instruction-cache
+flushes, and protection restoration take place. A failure restores every byte
+and page protection touched by the attempt before threads resume. New threads
+created after the thread snapshot are not suspended; their first read of an
+entry sees either the complete old 8-byte block or the complete new one.
+
+The native `Phone.json` UI-adaptation rules handle the HUD inset. The DLL does
+not write the resolution, draw custom margins, modify any file on disk, or
+implement a replacement HUD. The runtime log `starrail_indent_runtime.log` is
+written beside the DLL and records the configuration, window wait, preflight,
+suspension count, and atomic patch result.
 
 ## Rollback
 
@@ -95,6 +115,14 @@ process exits.
 
 - Forced `IsMobilePlatform` and Phone adaptation are process-wide, not limited
   to the settings screen. Other mobile-only UI code may take different paths.
+- Installation briefly suspends the game's other threads while patching, which
+  can cause a short pause. The plugin allocates one executable trampoline page
+  for the float override and leaves it mapped for the life of the process.
+- If any required entry point, alignment check, thread suspension, memory
+  protection change, atomic write, or cache flush fails, no override from the
+  attempt is left active. Rollback can itself fail only if the OS refuses to
+  restore the page protection it granted moments earlier; that case is logged
+  as `rollback=INCOMPLETE`.
 - The three numeric RVAs are specific to the tested 4.7.0 build. A newer game
   update will make the byte guard refuse instead of applying them; a new
   version needs a new audit and updated constants.

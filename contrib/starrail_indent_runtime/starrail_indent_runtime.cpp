@@ -1,18 +1,28 @@
-// StarRail 4.7.0 touch-indent experiment.
+// StarRail 4.7.0 touch-indent runtime.
 //
-// This is a process-local experiment loaded into StarRail by an existing
-// injector. It changes no bytes on disk. The targeted native methods are
-// patched only when their first instruction bytes match the 4.7.0 build
-// recorded below. Kill the game to discard the patches.
+// A process-local, opt-in plugin loaded via the unlocker's -loadlib path.
+// It changes no bytes on disk. After the real game window is present, all
+// enabled native entry points are verified before any code is modified.
+// Installation uses aligned eight-byte atomic writes while the process owns
+// the target pages and the other threads are temporarily suspended. A failure
+// restores any bytes or page protections changed by this attempt.
 
 #define WIN32_LEAN_AND_MEAN
+#define NOMINMAX
 #include <Windows.h>
+#include <TlHelp32.h>
+#include <climits>
+#include <cstdarg>
 #include <cstdint>
 #include <cstdio>
-#include <cstdarg>
 #include <cstdlib>
+#include <cstring>
 #include <cwchar>
+#include <cwctype>
+#include <limits>
 #include <string>
+#include <utility>
+#include <vector>
 
 namespace {
 
@@ -20,18 +30,23 @@ constexpr wchar_t kLogFile[] = L"starrail_indent_runtime.log";
 constexpr wchar_t kConfigFile[] = L"starrail_indent_runtime.ini";
 constexpr wchar_t kWindowClass[] = L"UnityWndClass";
 
-// RVAs from the locally extracted 4.7.0 metadata (GameAssembly.dll image base
-// is normally 0x180000000, but always read the base returned by the loader).
+// RVAs from the locally extracted 4.7.0 metadata.
 constexpr uintptr_t kRvaIsMobilePlatform = 0x1CA93D20;
 constexpr uintptr_t kRvaGetUIAdaptiveDeviceType = 0x1CA993C0;
 constexpr uintptr_t kRvaGetMaxCustomHorizontalIndent = 0x1A0E8130;
 
-constexpr uint8_t kExpectedIsMobilePlatform[12] = {
+constexpr size_t kEntryCheckBytes = 12;
+constexpr size_t kAtomicPatchBytes = 8;
+constexpr size_t kMaxPatches = 3;
+
+constexpr uint8_t kExpectedIsMobilePlatform[kEntryCheckBytes] = {
     0x48, 0x83, 0xEC, 0x28, 0x80, 0x3D, 0xDA, 0xDE, 0x5B, 0xED, 0x00, 0x75};
-constexpr uint8_t kExpectedUIAdaptiveDeviceType[12] = {
+constexpr uint8_t kExpectedUIAdaptiveDeviceType[kEntryCheckBytes] = {
     0x48, 0x83, 0xEC, 0x28, 0x80, 0x3D, 0x7E, 0x88, 0x5B, 0xED, 0x00, 0x75};
-constexpr uint8_t kExpectedGetMaxIndent[12] = {
+constexpr uint8_t kExpectedGetMaxIndent[kEntryCheckBytes] = {
     0x56, 0x48, 0x83, 0xEC, 0x30, 0x0F, 0x29, 0x74, 0x24, 0x20, 0x80, 0x3D};
+
+static_assert(sizeof(LONG64) == kAtomicPatchBytes, "atomic exchange must cover one full patch");
 
 HMODULE g_self = nullptr;
 std::wstring g_folder;
@@ -49,7 +64,8 @@ void AppendLog(const wchar_t* fmt, ...) {
   _vsnwprintf_s(body, _countof(body), _TRUNCATE, fmt, args);
   va_end(args);
   wchar_t line[1800]{};
-  _snwprintf_s(line, _countof(line), _TRUNCATE, L"%04u-%02u-%02u %02u:%02u:%02u.%03u pid=%lu [starrail-indent] %s\r\n",
+  _snwprintf_s(line, _countof(line), _TRUNCATE,
+               L"%04u-%02u-%02u %02u:%02u:%02u.%03u pid=%lu [starrail-indent] %s\r\n",
                t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond, t.wMilliseconds,
                GetCurrentProcessId(), body);
   std::wstring path = g_folder + L"\\" + kLogFile;
@@ -70,31 +86,52 @@ std::wstring IniString(const wchar_t* key, const wchar_t* fallback) {
   return buf;
 }
 
-int IniInt(const wchar_t* key, int fallback) {
-  std::wstring s = IniString(key, L"");
-  if (s.empty()) return fallback;
-  wchar_t* end = nullptr;
-  long v = wcstol(s.c_str(), &end, 0);
-  return end == s.c_str() ? fallback : static_cast<int>(v);
+std::wstring TrimAndLowerAscii(std::wstring value) {
+  size_t first = 0;
+  size_t last = value.size();
+  while (first < last && iswspace(value[first])) ++first;
+  while (last > first && iswspace(value[last - 1])) --last;
+  value = value.substr(first, last - first);
+  for (wchar_t& ch : value) {
+    if (ch >= L'A' && ch <= L'Z') ch = static_cast<wchar_t>(ch - L'A' + L'a');
+  }
+  return value;
 }
 
-bool IniBool(const wchar_t* key, bool fallback) {
-  wchar_t buf[32]{};
-  std::wstring s = IniString(key, fallback ? L"1" : L"0");
-  if (s.empty()) return fallback;
-  wcscpy_s(buf, s.c_str());
-  _wcslwr_s(buf, _countof(buf));
-  return wcscmp(buf, L"1") == 0 || wcscmp(buf, L"true") == 0 || wcscmp(buf, L"yes") == 0 ||
-         wcscmp(buf, L"on") == 0;
+// Empty/missing values keep the compiled default. Unknown values mark the
+// configuration invalid so the worker installs nothing.
+bool IniBool(const wchar_t* key, bool fallback, bool& valid) {
+  std::wstring value = IniString(key, L"");
+  if (value.empty()) return fallback;
+  value = TrimAndLowerAscii(std::move(value));
+  if (value == L"1" || value == L"true" || value == L"yes" || value == L"on") return true;
+  if (value == L"0" || value == L"false" || value == L"no" || value == L"off") return false;
+  valid = false;
+  return fallback;
 }
 
-float IniFloat(const wchar_t* key, float fallback) {
-  std::wstring s = IniString(key, L"");
-  if (s.empty()) return fallback;
+int IniInt(const wchar_t* key, int fallback, bool& valid) {
+  std::wstring value = IniString(key, L"");
+  if (value.empty()) return fallback;
   wchar_t* end = nullptr;
-  double v = wcstod(s.c_str(), &end);
-  if (end == s.c_str() || !(v > 0.0) || !(v < 100000.0)) return fallback;
-  return static_cast<float>(v);
+  long parsed = wcstol(value.c_str(), &end, 0);
+  if (end == value.c_str() || *end != 0 || parsed < INT_MIN || parsed > INT_MAX) {
+    valid = false;
+    return fallback;
+  }
+  return static_cast<int>(parsed);
+}
+
+float IniFloat(const wchar_t* key, float fallback, bool& valid) {
+  std::wstring value = IniString(key, L"");
+  if (value.empty()) return fallback;
+  wchar_t* end = nullptr;
+  double parsed = wcstod(value.c_str(), &end);
+  if (end == value.c_str() || *end != 0 || !(parsed > 0.0) || !(parsed < 100000.0)) {
+    valid = false;
+    return fallback;
+  }
+  return static_cast<float>(parsed);
 }
 
 void HexBytes(const uint8_t* p, size_t n, wchar_t* out, size_t out_count) {
@@ -105,45 +142,8 @@ void HexBytes(const uint8_t* p, size_t n, wchar_t* out, size_t out_count) {
   }
 }
 
-bool InstallPatch(const wchar_t* name, uintptr_t rva, const uint8_t* expected, size_t check_len,
-                  const uint8_t* replacement, size_t patch_len) {
-  HMODULE ga = GetModuleHandleW(L"GameAssembly.dll");
-  if (!ga) {
-    AppendLog(L"%ls: GameAssembly.dll not loaded", name);
-    return false;
-  }
-  uint8_t* target = reinterpret_cast<uint8_t*>(reinterpret_cast<uintptr_t>(ga) + rva);
-  __try {
-    if (memcmp(target, expected, check_len) != 0) {
-      wchar_t got[96]{};
-      HexBytes(target, check_len, got, _countof(got));
-      AppendLog(L"%ls: REFUSED: unexpected entry bytes at %p (got %ls); not 4.7.0 layout", name,
-                target, got);
-      return false;
-    }
-    DWORD old = 0;
-    if (!VirtualProtect(target, patch_len, PAGE_EXECUTE_READWRITE, &old)) {
-      AppendLog(L"%ls: VirtualProtect failed (%lu)", name, GetLastError());
-      return false;
-    }
-    bool ok = true;
-    SIZE_T done = 0;
-    if (!WriteProcessMemory(GetCurrentProcess(), target, replacement, patch_len, &done) ||
-        done != patch_len) {
-      AppendLog(L"%ls: WriteProcessMemory failed (%lu), wrote %llu of %llu", name, GetLastError(),
-                static_cast<unsigned long long>(done), static_cast<unsigned long long>(patch_len));
-      ok = false;
-    }
-    DWORD ignored = 0;
-    VirtualProtect(target, patch_len, old, &ignored);
-    if (ok) FlushInstructionCache(GetCurrentProcess(), target, patch_len);
-    AppendLog(L"%ls: %ls at %p (base=%p, rva=0x%llX, %llu bytes)", name, ok ? L"patched" : L"FAILED",
-              target, ga, static_cast<unsigned long long>(rva), static_cast<unsigned long long>(patch_len));
-    return ok;
-  } __except (EXCEPTION_EXECUTE_HANDLER) {
-    AppendLog(L"%ls: exception reading/writing target (0x%08lX)", name, GetExceptionCode());
-    return false;
-  }
+bool IsAlignedTo8(const void* ptr) {
+  return (reinterpret_cast<uintptr_t>(ptr) & (kAtomicPatchBytes - 1)) == 0;
 }
 
 bool IsOwnVisibleWindow(HWND hwnd) {
@@ -151,9 +151,9 @@ bool IsOwnVisibleWindow(HWND hwnd) {
   GetWindowThreadProcessId(hwnd, &pid);
   if (pid != GetCurrentProcessId() || !IsWindowVisible(hwnd)) return false;
   wchar_t cls[128]{};
-  GetClassNameW(hwnd, cls, _countof(cls));
-  // Avoid matching temporary launcher helpers; the Unity game window is the
-  // one with an actual client area.
+  const int length = GetClassNameW(hwnd, cls, _countof(cls));
+  if (length <= 0 || length >= static_cast<int>(_countof(cls))) return false;
+  if (_wcsicmp(cls, kWindowClass) != 0) return false;
   RECT rc{};
   if (!GetClientRect(hwnd, &rc)) return false;
   return (rc.right - rc.left) > 320 && (rc.bottom - rc.top) > 200;
@@ -169,7 +169,316 @@ BOOL CALLBACK FindOwnWindow(HWND hwnd, LPARAM) {
   return TRUE;
 }
 
+struct PatchSpec {
+  const wchar_t* name;
+  uintptr_t rva;
+  const uint8_t* expected;
+  uint8_t replacement[kAtomicPatchBytes];
+  bool float_trampoline;
+  uint32_t float_bits;
+};
+
+void SetDirectReplacement(PatchSpec& spec, const uint8_t* code, size_t code_size) {
+  memset(spec.replacement, 0x90, sizeof(spec.replacement));
+  memcpy(spec.replacement, code, code_size);
+}
+
+// Allocate an executable page within signed rel32 reach of the float method.
+// The search uses VirtualQuery and allocates only in free regions, so it does
+// not depend on the module having a pre-existing code cave.
+void* AllocateTrampolineNear(uint8_t* target) {
+  SYSTEM_INFO system_info{};
+  GetSystemInfo(&system_info);
+  const uintptr_t granularity = system_info.dwAllocationGranularity;
+  const uintptr_t target_address = reinterpret_cast<uintptr_t>(target);
+  constexpr uintptr_t kSearchReach = 0x70000000ULL;
+  const uintptr_t lower = target_address > kSearchReach ? target_address - kSearchReach : granularity;
+  const uintptr_t upper = target_address < std::numeric_limits<uintptr_t>::max() - kSearchReach
+                              ? target_address + kSearchReach
+                              : std::numeric_limits<uintptr_t>::max();
+  uintptr_t cursor = lower & ~(static_cast<uintptr_t>(granularity) - 1);
+  while (cursor < upper) {
+    MEMORY_BASIC_INFORMATION info{};
+    if (VirtualQuery(reinterpret_cast<LPCVOID>(cursor), &info, sizeof(info)) != sizeof(info)) {
+      cursor += granularity;
+      continue;
+    }
+    const uintptr_t base = reinterpret_cast<uintptr_t>(info.BaseAddress);
+    const uintptr_t end = base + info.RegionSize;
+    if (info.State == MEM_FREE) {
+      uintptr_t candidate = base < cursor
+                                ? ((cursor + granularity - 1) &
+                                   ~(static_cast<uintptr_t>(granularity) - 1))
+                                : base;
+      while (candidate + 0x1000 <= end && candidate < upper) {
+        void* memory = VirtualAlloc(reinterpret_cast<LPVOID>(candidate), 0x1000,
+                                    MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
+        if (memory) {
+          const int64_t delta = static_cast<int64_t>(reinterpret_cast<uintptr_t>(memory)) -
+                                (static_cast<int64_t>(target_address) + 5);
+          if (delta >= INT32_MIN && delta <= INT32_MAX) return memory;
+          VirtualFree(memory, 0, MEM_RELEASE);
+        }
+        candidate += granularity;
+      }
+    }
+    if (end <= cursor) break;
+    cursor = end;
+  }
+  return nullptr;
+}
+
+class OtherThreads {
+ public:
+  ~OtherThreads() { CloseAll(); }
+
+  bool Prepare(DWORD& error) {
+    error = ERROR_SUCCESS;
+    HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+    if (snapshot == INVALID_HANDLE_VALUE) {
+      error = GetLastError();
+      return false;
+    }
+    const DWORD own_pid = GetCurrentProcessId();
+    const DWORD own_tid = GetCurrentThreadId();
+    std::vector<DWORD> ids;
+    THREADENTRY32 entry{};
+    entry.dwSize = sizeof(entry);
+    if (Thread32First(snapshot, &entry)) {
+      do {
+        if (entry.th32OwnerProcessID == own_pid && entry.th32ThreadID != own_tid) {
+          ids.push_back(entry.th32ThreadID);
+        }
+        entry.dwSize = sizeof(entry);
+      } while (Thread32Next(snapshot, &entry));
+    }
+    const DWORD enumerate_error = GetLastError();
+    CloseHandle(snapshot);
+    if (enumerate_error != ERROR_NO_MORE_FILES) {
+      error = enumerate_error;
+      return false;
+    }
+    handles_.reserve(ids.size());
+    for (DWORD id : ids) {
+      HANDLE thread = OpenThread(THREAD_SUSPEND_RESUME, FALSE, id);
+      if (!thread) {
+        error = GetLastError();
+        CloseAll();
+        return false;
+      }
+      handles_.push_back(thread);
+    }
+    return true;
+  }
+
+  size_t SuspendAll() {
+    size_t suspended = 0;
+    for (HANDLE thread : handles_) {
+      if (SuspendThread(thread) == static_cast<DWORD>(-1)) break;
+      ++suspended;
+    }
+    return suspended;
+  }
+
+  void ResumeFirst(size_t count) {
+    for (size_t i = 0; i < count && i < handles_.size(); ++i) ResumeThread(handles_[i]);
+  }
+
+  void ResumeAll() { ResumeFirst(handles_.size()); }
+
+  size_t size() const { return handles_.size(); }
+
+  void CloseAll() {
+    for (HANDLE thread : handles_) {
+      if (thread) CloseHandle(thread);
+    }
+    handles_.clear();
+  }
+
+ private:
+  std::vector<HANDLE> handles_;
+};
+
+struct Installation {
+  bool ok = false;
+  bool rollback_ok = true;
+  DWORD error = 0;
+  size_t failed_index = 0;
+  bool written[kMaxPatches]{};
+  bool protection_touched[kMaxPatches]{};
+  DWORD original_protect[kMaxPatches]{};
+  uint64_t original_bytes[kMaxPatches]{};
+};
+
+bool PreflightTargets(HMODULE ga, PatchSpec specs[], uint8_t* targets[], size_t count) {
+  __try {
+    for (size_t i = 0; i < count; ++i) {
+      targets[i] = reinterpret_cast<uint8_t*>(
+          reinterpret_cast<uintptr_t>(ga) + specs[i].rva);
+      if (!IsAlignedTo8(targets[i])) {
+        AppendLog(L"%ls: REFUSED: target %p is not aligned for an atomic patch", specs[i].name,
+                  targets[i]);
+        return false;
+      }
+      if (memcmp(targets[i], specs[i].expected, kEntryCheckBytes) != 0) {
+        wchar_t got[96]{};
+        HexBytes(targets[i], kEntryCheckBytes, got, _countof(got));
+        AppendLog(L"%ls: REFUSED: unexpected entry bytes at %p (got %ls); no patches installed",
+                  specs[i].name, targets[i], got);
+        return false;
+      }
+    }
+  } __except (EXCEPTION_EXECUTE_HANDLER) {
+    AppendLog(L"preflight exception 0x%08lX; no patches installed", GetExceptionCode());
+    return false;
+  }
+  return true;
+}
+
+// Called only while every other process thread is suspended. No CRT
+// allocation, logging, or loader operation is performed here.
+Installation ApplyWhileSuspended(PatchSpec specs[], uint8_t* targets[], size_t count) {
+  Installation result;
+  result.ok = true;
+
+  for (size_t i = 0; i < count; ++i) {
+    if (memcmp(targets[i], specs[i].expected, kEntryCheckBytes) != 0) {
+      result.ok = false;
+      result.failed_index = i;
+      result.error = ERROR_RETRY;
+      break;
+    }
+  }
+
+  if (result.ok) {
+    for (size_t i = 0; i < count; ++i) {
+      if (!VirtualProtect(targets[i], kAtomicPatchBytes, PAGE_EXECUTE_READWRITE,
+                          &result.original_protect[i])) {
+        result.ok = false;
+        result.failed_index = i;
+        result.error = GetLastError();
+        break;
+      }
+      result.protection_touched[i] = true;
+    }
+  }
+
+  if (result.ok) {
+    for (size_t i = 0; i < count; ++i) {
+      uint64_t replacement = 0;
+      uint64_t expected = 0;
+      memcpy(&replacement, specs[i].replacement, kAtomicPatchBytes);
+      memcpy(&expected, targets[i], kAtomicPatchBytes);
+      result.original_bytes[i] = expected;
+      volatile LONG64* slot = reinterpret_cast<volatile LONG64*>(targets[i]);
+      const uint64_t previous = static_cast<uint64_t>(
+          InterlockedExchange64(slot, static_cast<LONG64>(replacement)));
+      result.written[i] = true;
+      if (previous != expected) {
+        result.ok = false;
+        result.failed_index = i;
+        result.error = ERROR_RETRY;
+        break;
+      }
+      if (!FlushInstructionCache(GetCurrentProcess(), targets[i], kAtomicPatchBytes)) {
+        result.ok = false;
+        result.failed_index = i;
+        result.error = GetLastError();
+        break;
+      }
+    }
+  }
+
+  if (result.ok) {
+    for (size_t i = 0; i < count; ++i) {
+      DWORD ignored = 0;
+      if (!VirtualProtect(targets[i], kAtomicPatchBytes, result.original_protect[i], &ignored)) {
+        result.ok = false;
+        result.failed_index = i;
+        result.error = GetLastError();
+        break;
+      }
+    }
+  }
+
+  if (!result.ok) {
+    // Restore every byte this attempt exchanged, newest first, then return
+    // each page to the protection that was present when we arrived.
+    for (size_t reverse = count; reverse > 0; --reverse) {
+      const size_t i = reverse - 1;
+      if (!result.written[i]) continue;
+      DWORD ignored = 0;
+      if (VirtualProtect(targets[i], kAtomicPatchBytes, PAGE_EXECUTE_READWRITE, &ignored)) {
+        InterlockedExchange64(reinterpret_cast<volatile LONG64*>(targets[i]),
+                              static_cast<LONG64>(result.original_bytes[i]));
+        FlushInstructionCache(GetCurrentProcess(), targets[i], kAtomicPatchBytes);
+        result.written[i] = false;
+      } else {
+        result.rollback_ok = false;
+      }
+    }
+    for (size_t i = 0; i < count; ++i) {
+      if (!result.protection_touched[i]) continue;
+      DWORD ignored = 0;
+      if (!VirtualProtect(targets[i], kAtomicPatchBytes, result.original_protect[i], &ignored)) {
+        result.rollback_ok = false;
+      }
+      result.protection_touched[i] = false;
+    }
+  } else {
+    for (size_t i = 0; i < count; ++i) result.protection_touched[i] = false;
+  }
+  return result;
+}
+
 DWORD WINAPI WorkerThread(LPVOID) {
+  // Configuration belongs to the worker's startup, before any wait. The DLL
+  // does file I/O neither in DllMain nor after the game starts running.
+  bool config_valid = true;
+  const bool patch_mobile = IniBool(L"patch_is_mobile_platform", true, config_valid);
+  const int adaptive_type = IniInt(L"adaptive_device_type", -1, config_valid);
+  const float max_indent = IniFloat(L"max_horizontal_indent", 200.0f, config_valid);
+  const bool patch_max = IniBool(L"patch_max_horizontal_indent", true, config_valid);
+  if (!config_valid) {
+    AppendLog(L"invalid configuration value; no patches installed");
+    return 0;
+  }
+  AppendLog(L"configuration read once by worker before waiting: patchMobile=%d adaptiveType=%d patchMax=%d max=%.0f",
+            patch_mobile ? 1 : 0, adaptive_type, patch_max ? 1 : 0, max_indent);
+
+  PatchSpec specs[kMaxPatches]{};
+  size_t spec_count = 0;
+  if (patch_mobile) {
+    PatchSpec& spec = specs[spec_count++];
+    spec.name = L"AppUtils.get_IsMobilePlatform() -> true";
+    spec.rva = kRvaIsMobilePlatform;
+    spec.expected = kExpectedIsMobilePlatform;
+    const uint8_t code[] = {0xB0, 0x01, 0xC3};  // mov al,1 ; ret
+    SetDirectReplacement(spec, code, sizeof(code));
+  }
+  if (adaptive_type >= 0) {
+    PatchSpec& spec = specs[spec_count++];
+    spec.name = L"AppUtils.get_UIAdaptiveDeviceType() -> override";
+    spec.rva = kRvaGetUIAdaptiveDeviceType;
+    spec.expected = kExpectedUIAdaptiveDeviceType;
+    const uint32_t value = static_cast<uint32_t>(adaptive_type);
+    const uint8_t code[] = {0xB8, static_cast<uint8_t>(value), static_cast<uint8_t>(value >> 8),
+                            static_cast<uint8_t>(value >> 16), static_cast<uint8_t>(value >> 24), 0xC3};
+    SetDirectReplacement(spec, code, sizeof(code));
+  }
+  if (patch_max) {
+    PatchSpec& spec = specs[spec_count++];
+    spec.name = L"UIAdaptUtils.GetMaxCustomHorizontalIndentValue() -> float override";
+    spec.rva = kRvaGetMaxCustomHorizontalIndent;
+    spec.expected = kExpectedGetMaxIndent;
+    spec.float_trampoline = true;
+    memcpy(&spec.float_bits, &max_indent, sizeof(spec.float_bits));
+  }
+  if (spec_count == 0) {
+    AppendLog(L"no overrides enabled; exiting without changes");
+    return 0;
+  }
+
   HMODULE ga = nullptr;
   for (int i = 0; i < 600; ++i) {
     ga = GetModuleHandleW(L"GameAssembly.dll");
@@ -177,15 +486,12 @@ DWORD WINAPI WorkerThread(LPVOID) {
     Sleep(100);
   }
   if (!ga) {
-    AppendLog(L"GameAssembly.dll did not appear within 60s; no patches");
+    AppendLog(L"GameAssembly.dll did not appear within 60s; no patches installed");
     return 0;
   }
-  AppendLog(L"worker start: module=%p, screen=%dx%d", ga, GetSystemMetrics(SM_CXSCREEN),
-            GetSystemMetrics(SM_CYSCREEN));
+  AppendLog(L"worker waiting for game window: module=%p, screen=%dx%d", ga,
+            GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN));
 
-  // Let the engine finish its first frame and input-window creation before
-  // changing code. Settings are opened much later, so these early getters are
-  // already redirected if anything calls them during startup.
   bool saw_window = false;
   for (int i = 0; i < 900; ++i) {
     g_found_window = false;
@@ -196,38 +502,98 @@ DWORD WINAPI WorkerThread(LPVOID) {
     }
     Sleep(100);
   }
+  if (!saw_window) {
+    AppendLog(L"window wait timed out; no patches installed");
+    return 0;
+  }
   Sleep(1500);
-  AppendLog(L"window wait finished: saw_unity_class=%d; installing requested overrides", saw_window ? 1 : 0);
 
-  const bool patchMobile = IniBool(L"patch_is_mobile_platform", true);
-  const int adaptiveType = IniInt(L"adaptive_device_type", -1);
-  const float maxIndent = IniFloat(L"max_horizontal_indent", 200.0f);
-  const bool patchMax = IniBool(L"patch_max_horizontal_indent", true);
+  uint8_t* targets[kMaxPatches]{};
+  if (!PreflightTargets(ga, specs, targets, spec_count)) return 0;
+  AppendLog(L"preflight passed for %llu enabled entry points", static_cast<unsigned long long>(spec_count));
 
-  if (patchMobile) {
-    const uint8_t code[] = {0xB0, 0x01, 0xC3};  // mov al,1 ; ret
-    InstallPatch(L"AppUtils.get_IsMobilePlatform() -> true", kRvaIsMobilePlatform,
-                 kExpectedIsMobilePlatform, sizeof(kExpectedIsMobilePlatform), code, sizeof(code));
+  void* trampoline = nullptr;
+  size_t float_index = spec_count;
+  for (size_t i = 0; i < spec_count; ++i) {
+    if (specs[i].float_trampoline) {
+      float_index = i;
+      break;
+    }
   }
-  if (adaptiveType >= 0) {
-    uint32_t v = static_cast<uint32_t>(adaptiveType);
-    const uint8_t code[] = {0xB8, static_cast<uint8_t>(v), static_cast<uint8_t>(v >> 8),
-                            static_cast<uint8_t>(v >> 16), static_cast<uint8_t>(v >> 24), 0xC3};
-    InstallPatch(L"AppUtils.get_UIAdaptiveDeviceType() -> override", kRvaGetUIAdaptiveDeviceType,
-                 kExpectedUIAdaptiveDeviceType, sizeof(kExpectedUIAdaptiveDeviceType), code, sizeof(code));
+  if (float_index < spec_count) {
+    PatchSpec& spec = specs[float_index];
+    trampoline = AllocateTrampolineNear(targets[float_index]);
+    if (!trampoline) {
+      AppendLog(L"%ls: no near executable page available; no patches installed", spec.name);
+      return 0;
+    }
+    uint8_t stub[16] = {
+        0xB8, static_cast<uint8_t>(spec.float_bits), static_cast<uint8_t>(spec.float_bits >> 8),
+        static_cast<uint8_t>(spec.float_bits >> 16), static_cast<uint8_t>(spec.float_bits >> 24),
+        0x66, 0x0F, 0x6E, 0xC0, 0xC3};  // mov eax,bits ; movd xmm0,eax ; ret
+    memcpy(trampoline, stub, sizeof(stub));
+    FlushInstructionCache(GetCurrentProcess(), trampoline, sizeof(stub));
+    DWORD stub_old = 0;
+    if (!VirtualProtect(trampoline, 0x1000, PAGE_EXECUTE_READ, &stub_old)) {
+      AppendLog(L"trampoline protection failed (%lu); no patches installed", GetLastError());
+      VirtualFree(trampoline, 0, MEM_RELEASE);
+      return 0;
+    }
+    const int64_t displacement = static_cast<int64_t>(reinterpret_cast<uintptr_t>(trampoline)) -
+                                 (static_cast<int64_t>(reinterpret_cast<uintptr_t>(targets[float_index])) + 5);
+    const int32_t relative = static_cast<int32_t>(displacement);
+    spec.replacement[0] = 0xE9;
+    memcpy(spec.replacement + 1, &relative, sizeof(relative));
+    spec.replacement[5] = 0x90;
+    spec.replacement[6] = 0x90;
+    spec.replacement[7] = 0x90;
   }
-  if (patchMax) {
-    uint32_t bits = 0;
-    memcpy(&bits, &maxIndent, sizeof(bits));
-    const uint8_t code[] = {0xB8, static_cast<uint8_t>(bits), static_cast<uint8_t>(bits >> 8),
-                            static_cast<uint8_t>(bits >> 16), static_cast<uint8_t>(bits >> 24),
-                            0x66, 0x0F, 0x6E, 0xC0, 0xC3};  // mov eax,bits ; movd xmm0,eax ; ret
-    InstallPatch(L"UIAdaptUtils.GetMaxCustomHorizontalIndentValue() -> float override",
-                 kRvaGetMaxCustomHorizontalIndent, kExpectedGetMaxIndent, sizeof(kExpectedGetMaxIndent),
-                 code, sizeof(code));
+
+  OtherThreads other_threads;
+  DWORD thread_error = ERROR_SUCCESS;
+  if (!other_threads.Prepare(thread_error)) {
+    AppendLog(L"could not prepare thread list (%lu); no patches installed", thread_error);
+    if (trampoline) VirtualFree(trampoline, 0, MEM_RELEASE);
+    return 0;
   }
-  AppendLog(L"worker finished: patchMobile=%d adaptiveType=%d patchMax=%d max=%.0f (configuration is read once at launch)",
-            patchMobile ? 1 : 0, adaptiveType, patchMax ? 1 : 0, maxIndent);
+  const size_t suspended = other_threads.SuspendAll();
+  if (suspended != other_threads.size()) {
+    other_threads.ResumeFirst(suspended);
+    other_threads.CloseAll();
+    AppendLog(L"could not suspend all process threads (%llu of %llu); no patches installed",
+              static_cast<unsigned long long>(suspended),
+              static_cast<unsigned long long>(other_threads.size()));
+    if (trampoline) VirtualFree(trampoline, 0, MEM_RELEASE);
+    return 0;
+  }
+  const size_t total_threads = other_threads.size();
+  Installation outcome = ApplyWhileSuspended(specs, targets, spec_count);
+  other_threads.ResumeAll();
+  other_threads.CloseAll();
+  AppendLog(L"installation synchronized: suspended %llu other threads",
+            static_cast<unsigned long long>(total_threads));
+
+  if (!outcome.ok) {
+    if (trampoline) {
+      // The target was restored before any thread resumed, so no live code
+      // can still reference this page.
+      VirtualFree(trampoline, 0, MEM_RELEASE);
+    }
+    AppendLog(L"%ls: FAILED at %p (error %lu); rollback=%ls",
+              specs[outcome.failed_index].name, targets[outcome.failed_index], outcome.error,
+              outcome.rollback_ok ? L"complete; no patches remain" : L"INCOMPLETE");
+    return 0;
+  }
+
+  for (size_t i = 0; i < spec_count; ++i) {
+    AppendLog(L"%ls: patched atomically at %p (base=%p, rva=0x%llX, %llu bytes)", specs[i].name,
+              targets[i], ga, static_cast<unsigned long long>(specs[i].rva),
+              static_cast<unsigned long long>(kAtomicPatchBytes));
+  }
+  if (trampoline) {
+    AppendLog(L"float trampoline: %p", trampoline);
+  }
+  AppendLog(L"worker finished: all enabled overrides installed");
   return 0;
 }
 
