@@ -39,6 +39,7 @@
  - unlocker.exe -[game] -EnableMobileUI -.......
  - DLL inject 
  - unlocker.exe -[game] -LoadLib [path]
+ - Optional experimental StarRail touch-UI indent runtime: see [contrib/starrail_indent_runtime](contrib/starrail_indent_runtime/README.md). It is opt-in and build-specific.
 
 ## Inject
  - Now must be unlocked by inject 
