@@ -528,7 +528,9 @@ Installation ApplyWhileSuspended(PatchSpec specs[], uint8_t* targets[], size_t c
       if (VirtualProtect(targets[i], kAtomicPatchBytes, PAGE_EXECUTE_READWRITE, &ignored)) {
         InterlockedExchange64(reinterpret_cast<volatile LONG64*>(targets[i]),
                               static_cast<LONG64>(result.original_bytes[i]));
-        FlushInstructionCache(GetCurrentProcess(), targets[i], kAtomicPatchBytes);
+        if (!FlushInstructionCache(GetCurrentProcess(), targets[i], kAtomicPatchBytes)) {
+          result.rollback_ok = false;
+        }
         result.written[i] = false;
       } else {
         result.rollback_ok = false;
@@ -649,10 +651,19 @@ DWORD WINAPI WorkerThread(LPVOID) {
         static_cast<uint8_t>(spec.float_bits >> 16), static_cast<uint8_t>(spec.float_bits >> 24),
         0x66, 0x0F, 0x6E, 0xC0, 0xC3};  // mov eax,bits ; movd xmm0,eax ; ret
     memcpy(trampoline, stub, sizeof(stub));
-    FlushInstructionCache(GetCurrentProcess(), trampoline, sizeof(stub));
+    if (!FlushInstructionCache(GetCurrentProcess(), trampoline, sizeof(stub))) {
+      const DWORD flush_error = GetLastError();
+      const BOOL freed = VirtualFree(trampoline, 0, MEM_RELEASE);
+      AppendLog(L"trampoline cache flush failed (%lu); no patches installed; unused page freed=%d",
+                flush_error, freed ? 1 : 0);
+      return 0;
+    }
     DWORD stub_old = 0;
     if (!VirtualProtect(trampoline, 0x1000, PAGE_EXECUTE_READ, &stub_old)) {
-      AppendLog(L"trampoline protection failed (%lu); no patches installed", GetLastError());
+      const DWORD protect_error = GetLastError();
+      const BOOL freed = VirtualFree(trampoline, 0, MEM_RELEASE);
+      AppendLog(L"trampoline protection failed (%lu); no patches installed; unused page freed=%d",
+                protect_error, freed ? 1 : 0);
       return 0;
     }
     const int64_t displacement = static_cast<int64_t>(reinterpret_cast<uintptr_t>(trampoline)) -

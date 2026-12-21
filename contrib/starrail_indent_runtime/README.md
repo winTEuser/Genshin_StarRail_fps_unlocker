@@ -136,17 +136,20 @@ process exits.
   to the settings screen. Other mobile-only UI code may take different paths.
 - Installation briefly suspends the game's other threads while patching, which
   can cause a short pause. The plugin allocates one executable trampoline page
-  for the float override and intentionally leaves it mapped for the life of
-  the process, including after an installation failure or rollback. It is
-  never freed, so a stale instruction pointer cannot return to an unmapped
-  page. Installation aborts if a thread keeps executing inside a target's
-  overwrite range across all retry attempts or if a thread context cannot be
-  inspected.
+  for the float override. If its initial cache flush or change to read/execute
+  protection fails before any target jump is published, that unused page is
+  freed and the result is logged. Once preparation succeeds the page is
+  intentionally left mapped for the life of the process, including after a
+  later installation failure or rollback; it is not freed, so a stale
+  instruction pointer cannot return to an unmapped page. Installation aborts
+  if a thread keeps executing inside a target's overwrite range across all
+  retry attempts or if a thread context cannot be inspected.
 - If any required entry point, alignment check, thread suspension, memory
-  protection change, atomic write, or cache flush fails, no override from the
-  attempt is left active. Rollback can itself fail only if the OS refuses to
-  restore the page protection it granted moments earlier; that case is logged
-  as `rollback=INCOMPLETE`.
+  protection change, atomic write, or forward cache flush fails, rollback
+  attempts to restore every touched byte and page protection. Rollback also
+  checks its own cache flushes. Failure of a restore protection or restore
+  flush is logged as `rollback=INCOMPLETE`; all other failure paths finish
+  with no override from the attempt left active.
 - The three numeric RVAs are specific to the tested 4.7.0 build. A newer game
   update will make the byte guard refuse instead of applying them; a new
   version needs a new audit and updated constants.
